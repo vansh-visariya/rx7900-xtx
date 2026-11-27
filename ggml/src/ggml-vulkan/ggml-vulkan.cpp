@@ -729,9 +729,15 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline_shader_create_info.setPNext(&pipeline_shader_stage_required_subgroup_size_create_info);
     }
 
+    // GGML_VK_PIPELINE_ISA=<name filter>: also capture the driver's internal representations (ISA) of the matching
+    // pipelines and write them to isa-<pipeline name>-<n>.txt in the working directory
+    static const char * pipeline_isa_filter = getenv("GGML_VK_PIPELINE_ISA");
+    const bool capture_isa = device->pipeline_executable_properties_support && pipeline_isa_filter != nullptr &&
+                             pipeline->name.find(pipeline_isa_filter) != std::string::npos;
     vk::ComputePipelineCreateInfo compute_pipeline_create_info(
         device->pipeline_executable_properties_support ?
-            vk::PipelineCreateFlagBits::eCaptureStatisticsKHR :
+            (capture_isa ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR | vk::PipelineCreateFlagBits::eCaptureInternalRepresentationsKHR
+                         : vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eCaptureStatisticsKHR)) :
             vk::PipelineCreateFlags{},
         pipeline_shader_create_info,
         pipeline->layout);
@@ -757,8 +763,20 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     }
 #endif
 
+    // GGML_VK_TRACE_PIPELINES=1: log every pipeline before and after the driver compiles it (finds driver compiler crashes)
+    static const bool trace_pipelines = [] { const char * e = getenv("GGML_VK_TRACE_PIPELINES"); return e && atoi(e) != 0; }();
+    if (trace_pipelines) {
+        std::string sc;
+        for (uint32_t c : specialization_constants) { sc += std::to_string(c) + ","; }
+        fprintf(stderr, "ggml_vulkan: compiling %s spv=%zu sg=%u full=%d spec=[%s]\n", pipeline->name.c_str(), spv_size, required_subgroup_size, (int) require_full_subgroups, sc.c_str());
+        fflush(stderr);
+    }
     try {
         pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+        if (trace_pipelines) {
+            fprintf(stderr, "ggml_vulkan: compiled  %s\n", pipeline->name.c_str());
+            fflush(stderr);
+        }
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: Compute pipeline creation failed for " << pipeline->name << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
@@ -778,6 +796,34 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         executableInfo.pipeline = pipeline->pipeline;
 
         auto statistics = device->device.getPipelineExecutableStatisticsKHR(executableInfo);
+
+        if (capture_isa) {
+            static std::atomic<int> isa_count{0};
+            VkPipelineExecutableInfoKHR info = executableInfo;
+            uint32_t n = 0;
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableInternalRepresentationsKHR(device->device, &info, &n, nullptr);
+            std::vector<VkPipelineExecutableInternalRepresentationKHR> reps(n, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR });
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableInternalRepresentationsKHR(device->device, &info, &n, reps.data());
+            std::vector<std::vector<char>> bufs(n);
+            for (uint32_t r = 0; r < n; r++) {
+                bufs[r].resize(reps[r].dataSize + 1, 0);
+                reps[r].pData = bufs[r].data();
+            }
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineExecutableInternalRepresentationsKHR(device->device, &info, &n, reps.data());
+            const std::string fname = "isa-" + pipeline->name + "-" + std::to_string(isa_count++) + ".txt";
+            FILE * f = fopen(fname.c_str(), "wb");
+            if (f) {
+                for (uint32_t r = 0; r < n; r++) {
+                    fprintf(f, "==== %s: %s\n", reps[r].name, reps[r].description);
+                    if (reps[r].isText) {
+                        fputs(bufs[r].data(), f);
+                    }
+                    fputs("\n", f);
+                }
+                fclose(f);
+                std::cerr << "ggml_vulkan: ISA of " << pipeline->name << " written to " << fname << std::endl;
+            }
+        }
 
         bool print_stats = !vk_pipeline_stats_filter.empty() &&
                            pipeline->name.find(vk_pipeline_stats_filter) != std::string::npos;
@@ -1406,7 +1452,9 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     if (path == FA_COOPMAT2 && k_type == GGML_TYPE_BF16 && !device->coopmat2_bf16_support) {
         path = FA_COOPMAT1;
     }
-    if (path == FA_COOPMAT1 && k_type == GGML_TYPE_BF16 && !device->coopmat_bf16_support) {
+    // the AMD proprietary driver (Adrenalin 26.10.1) crashes compiling the coopmat1 flash attention shader with bf16 K/V
+    if (path == FA_COOPMAT1 && k_type == GGML_TYPE_BF16 &&
+        (!device->coopmat_bf16_support || device->driver_id == vk::DriverId::eAmdProprietary)) {
         path = FA_SCALAR;
     }
 
@@ -1686,6 +1734,32 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 #endif
 }
 
+// Port of upstream #31587: AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile
+// much slower than the medium one; fixed drivers get the RADV configuration. GGML_VK_AMD_LARGE_TILE=0 keeps the old gate
+static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
+    if (device->driver_id != vk::DriverId::eAmdProprietary) {
+        return true;
+    }
+    static const bool enabled = [] { const char * e = getenv("GGML_VK_AMD_LARGE_TILE"); return !e || atoi(e) != 0; }();
+    if (!enabled) {
+        return false;
+    }
+    // AMD encodes driverVersion as major [31:22], build [21:0], not VK_MAKE_API_VERSION.
+    const uint32_t major = device->properties.driverVersion >> 22;
+    const uint32_t build = device->properties.driverVersion & 0x3fffff;
+    return major > 2 || (major == 2 && build >= 416);
+}
+
+// The fork's own RADV-only matmul work (128x256 tile, double-buffered tiles, f32 accumulators) was never run on the AMD
+// proprietary driver: opt in with GGML_VK_AMD_PROP_XL=1 on a driver that passes the large-tile check
+static bool ggml_vk_amd_radv_tuning_supported(const vk_device& device) {
+    if (device->driver_id != vk::DriverId::eAmdProprietary) {
+        return true;
+    }
+    static const bool opt_in = [] { const char * e = getenv("GGML_VK_AMD_PROP_XL"); return e && atoi(e) != 0; }();
+    return opt_in && ggml_vk_amd_large_tile_supported(device);
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -1828,7 +1902,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
             m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
-        } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && device->driver_id != vk::DriverId::eAmdProprietary) {
+        } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && ggml_vk_amd_large_tile_supported(device)) {
             // This is intentionally using tx_m values, slight performance increase
             l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
             l_warptile_mmq = l_warptile_mmq_int = { 256, 128, 128, 32, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
@@ -1841,7 +1915,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // (prompt processing with -ub 512). A dequantized A tile serves twice the columns: 7900 XTX, 512 columns,
         // iq3_xxs 50.4 -> 54.3 TFLOPS, iq3_s 52.9 -> 54.5, iq4_xs 53.0 -> 53.8, iq2_s 57.3 -> 56.8
         if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && device->architecture != AMD_GCN &&
-                device->driver_id != vk::DriverId::eAmdProprietary) {
+                ggml_vk_amd_radv_tuning_supported(device)) {
             xl_warptile_mmq = { 512, 128, 256, 32, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
             // in 32-wide subgroups: the WMMA A/B fragments are replicated per 16 lanes, so a 64-wide subgroup holds and
             // reads from shared memory twice their bytes. 16 subgroups of 32 x 64 (7900 XTX, 512 columns: iq3_s
@@ -2437,7 +2511,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         auto mm_nbuf = [&](const std::vector<uint32_t>& wt, const vk_matmul_pipeline_key& key) -> uint32_t {
             const bool quant = key.type_a != GGML_TYPE_F32 && key.type_a != GGML_TYPE_F16 && key.type_a != GGML_TYPE_BF16;
             if (!mm_dbuf || !quant || key.f16acc || key.mul_mat_id || device->vendor_id != VK_VENDOR_ID_AMD ||
-                device->driver_id == vk::DriverId::eAmdProprietary || wt[2] != 256) {
+                !ggml_vk_amd_radv_tuning_supported(device) || wt[2] != 256) {
                 return 1;
             }
             return ggml_vk_matmul_shmem_support(device, wt, false, key.type_a, 2) ? 2 : 1;
@@ -3114,6 +3188,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], "dequant_q4_0_transpose", dequant_q4_0_transpose_len, dequant_q4_0_transpose_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -4787,7 +4862,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             switch (device->vendor_id) {
 #ifndef GGML_VULKAN_RUN_TESTS
             case VK_VENDOR_ID_AMD:
-                device->mul_mat_l[i]    = device->coopmat_support && device->driver_id != vk::DriverId::eAmdProprietary;
+                device->mul_mat_l[i]    = device->coopmat_support && ggml_vk_amd_large_tile_supported(device);
                 device->mul_mat_m[i]    = true;
                 device->mul_mat_s[i]    = true;
                 device->mul_mat_id_l[i] = false;
@@ -5872,8 +5947,24 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
         return 1;
     }
 
+    // Ports of upstream #30146 (small n) and #30280 (large tiles) for RDNA3/4; this fork reports RDNA4 as AMD_RDNA3.
+    // GGML_VK_SPLIT_K_SMALLN=0 / GGML_VK_SPLIT_K_LARGE=0 switch each rule off
+    static const bool split_smalln = [] { const char * e = getenv("GGML_VK_SPLIT_K_SMALLN"); return !e || atoi(e) != 0; }();
+    static const bool split_large  = [] { const char * e = getenv("GGML_VK_SPLIT_K_LARGE");  return !e || atoi(e) != 0; }();
+    const bool rdna = ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture == AMD_RDNA3;
+    const bool rdna_smalln = rdna && split_smalln;
+
     uint32_t split_k = 1;
-    if (ctx->device->shader_core_count != 0 && n >= pipeline->wg_denoms[1]) {
+    if (rdna_smalln && ctx->device->shader_core_count != 0 && k >= 2048 && n <= 32) {
+        // Small n gives too few workgroups to hide latency, aim for 8 per CU. Small tiles are one subgroup each.
+        const uint32_t tiles = CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]);
+        if (tiles < 4 * ctx->device->shader_core_count) {
+            split_k = std::min(8u, CEIL_DIV(8 * ctx->device->shader_core_count, tiles));
+        }
+    }
+
+    // On RDNA, also split when n <= 64 only partly fills one tile column.
+    if (split_k == 1 && ctx->device->shader_core_count != 0 && (n >= pipeline->wg_denoms[1] || (rdna_smalln && n <= 64))) {
         // If k is 'large' and the SMs will fill less than halfway, use split_k.
         uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
         uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
@@ -5883,25 +5974,30 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
                 split_k = ctx->device->shader_core_count / (m_tiles * n_tiles);
             } else if (m_tiles * n_tiles <= ctx->device->shader_core_count * 2 / 3) {
                 split_k = 3;
+            } else if (rdna && split_large &&
+                       m_tiles * n_tiles > ctx->device->shader_core_count &&
+                       m_tiles * n_tiles <= ctx->device->shader_core_count * 4 / 3) {
+                // two waves, the second one at most 1/3 full
+                split_k = 3;
             }
             // Cap the split at 8x. Unless k is huge this is a lot of overhead.
             split_k = std::min(split_k, 8u);
-
-            // ggml_vk_matmul will align the splits to be a multiple of 256.
-            // If this rounded up size would cause the last split to be empty,
-            // then reduce the split count.
-            while (true) {
-                if (split_k == 1) {
-                    break;
-                }
-                uint32_t k_split = CEIL_DIV(k, split_k);
-                k_split = ROUNDUP_POW2(k_split, 256);
-                if (k_split * (split_k - 1) < k) {
-                    break;
-                }
-                split_k--;
-            }
         }
+    }
+
+    // ggml_vk_matmul will align the splits to be a multiple of 256.
+    // If this rounded up size would cause the last split to be empty,
+    // then reduce the split count.
+    while (true) {
+        if (split_k == 1) {
+            break;
+        }
+        uint32_t k_split = CEIL_DIV(k, split_k);
+        k_split = ROUNDUP_POW2(k_split, 256);
+        if (k_split * (split_k - 1) < k) {
+            break;
+        }
+        split_k--;
     }
 
     return split_k;
@@ -5972,7 +6068,7 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
     // accumulators and was not measured. GGML_VK_MM_F16ACC=1 keeps f16 accumulators
     static const bool mm_f16acc = [] { const char * e = getenv("GGML_VK_MM_F16ACC"); return e && atoi(e) != 0; }();
     if (ctx->device->coopmat_support && !mm_f16acc && ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
-        ctx->device->architecture == AMD_RDNA3 && ctx->device->driver_id != vk::DriverId::eAmdProprietary) {
+        ctx->device->architecture == AMD_RDNA3 && ggml_vk_amd_radv_tuning_supported(ctx->device)) {
         return false;
     }
     if (ctx->device->coopmat_support) {
@@ -8152,8 +8248,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // larger batches (prompt processing) also take the grouped-query layout and run on the coopmat1 GQA shader,
     // which dequantizes K/V itself instead of the f16 scratch copy: 7900 XTX, 6:1 GQA, q8_0 KV, 512-token batches
-    // 28 vs 18 TFLOPS (GGML_VK_FA_GQA_PREFILL=0 disables)
-    static const bool gqa_prefill = [] { const char * e = getenv("GGML_VK_FA_GQA_PREFILL"); return !e || atoi(e) != 0; }();
+    // 28 vs 18 TFLOPS (GGML_VK_FA_GQA_PREFILL=0 disables, =1 forces). On the AMD proprietary driver the f16 scratch copy
+    // is faster for batches of 64+ tokens (RX 9070, q4_0 KV, 32K prefill: 777 vs 615 t/s), so those keep it by default
+    static const int gqa_prefill_env = [] { const char * e = getenv("GGML_VK_FA_GQA_PREFILL"); return e ? (atoi(e) != 0 ? 1 : 0) : -1; }();
+    const bool gqa_prefill = gqa_prefill_env >= 0 ? gqa_prefill_env != 0
+                                                  : (ctx->device->driver_id != vk::DriverId::eAmdProprietary || neq1 < 64);
     const bool gqa_large_ok = gqa_prefill && neq1 > 8 && ctx->device->coopmat1_fa_support && !ctx->device->coopmat2 &&
                               neq2 > nek2 && neq2 % nek2 == 0 && neq2 / nek2 <= 16 &&
                               HSK % 64 == 0 && HSV % 64 == 0 && k->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_BF16;
@@ -8189,22 +8288,89 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc);
 
+    // grouped query attention on coopmat1 hardware: the shader that keeps the output in accumulators and
+    // loads each K/V block once per subgroup (GGML_VK_FA_GQA_SHADER=0 disables). 8 subgroups (KV blocks of
+    // 128 rows) when the head sizes allow it, else 4 (GGML_VK_FA_GQA_SG=4|8 forces one).
+    static const bool gqa_shader_enabled = [] { const char * e = getenv("GGML_VK_FA_GQA_SHADER"); return !e || atoi(e) != 0; }();
+    static const uint32_t gqa_sg_forced = [] { const char * e = getenv("GGML_VK_FA_GQA_SG"); return e ? (uint32_t) atoi(e) : 0u; }();
+    // subgroup size of the GQA shader: 32 on AMD when the device can run it (7900 XTX, q8_0 KV: 5 tokens at 64K
+    // 334 -> 303 us, 512 tokens 28 -> 33 TFLOPS), else the default. GGML_VK_FA_GQA_WAVE=N forces N
+    static const uint32_t gqa_wave_env = [] { const char * e = getenv("GGML_VK_FA_GQA_WAVE"); return e ? (uint32_t) atoi(e) : 0u; }();
+    // AMD proprietary Windows driver (RX 9070): 64-wide subgroups for head size 256 at decode / verify batches
+    // (24 heads over 4 KV heads, q4_0 KV, 4 tokens: 8K 57.6 -> 47.9 us, 32K 204 -> 171, 64K 428 -> 338; 16 tokens
+    // at 64K 3032 -> 2187), while head size 128 (DFlash2 draft: 2560 cells 14 -> 42 us) and 32-token batches
+    // (+5-8%) are slower with them
+    const bool gqa_wave64 = ctx->device->driver_id == vk::DriverId::eAmdProprietary && HSK >= 256 && HSV >= 256 && neq1 <= 16;
+    const uint32_t gqa_wave = gqa_wave_env ? gqa_wave_env : (ctx->device->vendor_id == VK_VENDOR_ID_AMD ? (gqa_wave64 ? 64u : 32u) : 0u);
+    const uint32_t gqa_sgs = (gqa_wave && ctx->device->subgroup_size_control &&
+                              ctx->device->subgroup_min_size <= gqa_wave && gqa_wave <= ctx->device->subgroup_max_size)
+                             ? gqa_wave : ctx->device->subgroup_size;
+    float gqa_max_bias = 0.0f;
+    float gqa_softcap  = 0.0f;
+    memcpy(&gqa_max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&gqa_softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    const bool gqa_shader_ok = gqa_shader_enabled && gqa_ratio > 1 &&
+                               k_type_eff != GGML_TYPE_BF16 && v_type_eff != GGML_TYPE_BF16 &&
+                               gqa_max_bias == 0.0f && gqa_softcap == 0.0f &&
+                               gqa_sgs >= 16 && gqa_sgs <= 64;
+    // subgroups of the GQA shader for a tile of gqa_br rows, 0 if it cannot run
+    auto gqa_pick_sg = [&](uint32_t gqa_br) -> uint32_t {
+        for (uint32_t sg : { 8u, 4u }) {
+            if (gqa_sg_forced ? sg != gqa_sg_forced : (sg == 8 && gqa_br == 16)) {
+                // one row tile: 4 subgroups with Q in registers measured faster
+                continue;
+            }
+            const uint32_t kch = sg >= 8 ? 32 : 64;
+            const uint32_t wg  = sg * gqa_sgs;
+            // q8_0 K/V load in 8-quant octets: 32-dim blocks per subgroup and 4-byte aligned rows
+            // q4_0 takes the same octet loads as q8_0 (18-byte blocks, two lanes per 8 quant bytes: low / high nibbles)
+            const bool k_is_oct = k_type_eff == GGML_TYPE_Q8_0 || k_type_eff == GGML_TYPE_Q4_0;
+            const bool v_is_oct = v_type_eff == GGML_TYPE_Q8_0 || v_type_eff == GGML_TYPE_Q4_0;
+            const bool k_oct_ok = !k_is_oct ||
+                                  (gqa_sgs % (kch / 8) == 0 && (16 * kch / 8) % gqa_sgs == 0 &&
+                                   nbk1 % 4 == 0 && nbk2 % 4 == 0 && nbk3 % 4 == 0);
+            // V^T is staged in pairs of rows, so a lane needs at least 2 consecutive V rows
+            const bool v_oct_ok = !v_is_oct ||
+                                  ((HSV / sg) % 32 == 0 && gqa_sgs % (HSV / sg / 8) == 0 && 16 * (HSV / sg / 8) >= 2 * gqa_sgs &&
+                                   nbv1 % 4 == 0 && nbv2 % 4 == 0 && nbv3 % 4 == 0);
+            const bool v_rows_ok = v_is_oct || 16 * (HSV / sg / 4) >= 2 * gqa_sgs;
+            // the shader keeps the output in 8 separate accumulator matrices (row tiles x HSV tiles per subgroup)
+            const bool o_tiles_ok = (gqa_br / 16) * (HSV / sg / 16) <= 8;
+            if (HSK % kch == 0 && HSV % (16 * sg) == 0 && wg / gqa_br <= gqa_sgs && k_oct_ok && v_oct_ok && v_rows_ok && o_tiles_ok &&
+                (16 * kch / 4) % gqa_sgs == 0 && (16 * HSV / sg / 4) % gqa_sgs == 0 && gqa_sgs % (HSV / sg / 4) == 0 &&
+                wg <= ctx->device->properties.limits.maxComputeWorkGroupSize[0] &&
+                ggml_vk_flash_attn_gqa_shmem_support(ctx->device, gqa_br, sg, HSK, HSV, f32acc)) {
+                return sg;
+            }
+        }
+        return 0u;
+    };
+
     // coopmat1: a workgroup takes several query tokens of the GQA group (up to two 16-row tiles), so a
     // small batch such as a speculative verify reads and dequantizes each K/V block once instead of once
-    // per token (GGML_VK_FA_GQA_TOKENS=0 disables)
+    // per token (GGML_VK_FA_GQA_TOKENS=0 disables). When the two-tile workgroup does not fit the shared
+    // memory, one tile still takes 16 / gqa_ratio tokens: the AMD proprietary Windows driver gives 32 KiB
+    // per workgroup, where the GQA shader fits 16 rows of head size 256 but not 32 (RX 9070, Qwen3.8-27B,
+    // 6 heads per KV head, q4_0 K/V: a 4-token verify at 64K reads the cache twice instead of four times).
+    // The packed tile runs on the GQA shader when it can, whose shared memory differs from the generic
+    // coopmat1 shader, so either one fitting is enough.
     uint32_t gqa_tokens = 1;
     static const bool gqa_tokens_enabled = [] { const char * e = getenv("GGML_VK_FA_GQA_TOKENS"); return !e || atoi(e) != 0; }();
     if (gqa_tokens_enabled && gqa_ratio > 1 && gqa_ratio <= 16 && neq1 > 1 && tuning_params.path == FA_COOPMAT1) {
-        gqa_tokens = std::min<uint32_t>((uint32_t) neq1, 32u / gqa_ratio);
-        if (gqa_tokens > 1) {
+        for (uint32_t rows : { 32u, 16u }) {
+            const uint32_t tokens = std::min<uint32_t>((uint32_t) neq1, rows / gqa_ratio);
+            if (tokens <= 1) {
+                break;
+            }
             vk_fa_tuning_params packed = tuning_params;
-            packed.block_rows = gqa_tokens * gqa_ratio > 16 ? 32 : 16;
-            if (ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, packed, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+            packed.block_rows = tokens * gqa_ratio > 16 ? 32 : 16;
+            if (ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, packed, HSK, HSV, f32acc, k_type_eff, v_type_eff) ||
+                (gqa_shader_ok && gqa_pick_sg(packed.block_rows) != 0)) {
+                gqa_tokens    = tokens;
                 tuning_params = packed;
                 N = gqa_tokens * gqa_ratio;
                 workgroups_x = CEIL_DIV((uint32_t) neq1, gqa_tokens);
-            } else {
-                gqa_tokens = 1;
+                break;
             }
         }
     }
@@ -8234,48 +8400,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1)) &&
                             gqa_tokens == 1;
 
-    // grouped query attention on coopmat1 hardware: the shader that keeps the output in accumulators and
-    // loads each K/V block once per subgroup (GGML_VK_FA_GQA_SHADER=0 disables). 8 subgroups (KV blocks of
-    // 128 rows) when the head sizes allow it, else 4 (GGML_VK_FA_GQA_SG=4|8 forces one).
-    static const bool gqa_shader_enabled = [] { const char * e = getenv("GGML_VK_FA_GQA_SHADER"); return !e || atoi(e) != 0; }();
-    static const uint32_t gqa_sg_forced = [] { const char * e = getenv("GGML_VK_FA_GQA_SG"); return e ? (uint32_t) atoi(e) : 0u; }();
-    // subgroup size of the GQA shader: 32 on AMD when the device can run it (7900 XTX, q8_0 KV: 5 tokens at 64K
-    // 334 -> 303 us, 512 tokens 28 -> 33 TFLOPS), else the default. GGML_VK_FA_GQA_WAVE=N forces N
-    static const uint32_t gqa_wave_env = [] { const char * e = getenv("GGML_VK_FA_GQA_WAVE"); return e ? (uint32_t) atoi(e) : 0u; }();
-    const uint32_t gqa_wave = gqa_wave_env ? gqa_wave_env : (ctx->device->vendor_id == VK_VENDOR_ID_AMD ? 32u : 0u);
-    const uint32_t gqa_sgs = (gqa_wave && ctx->device->subgroup_size_control &&
-                              ctx->device->subgroup_min_size <= gqa_wave && gqa_wave <= ctx->device->subgroup_max_size)
-                             ? gqa_wave : ctx->device->subgroup_size;
-    if (gqa_shader_enabled && gqa_ratio > 1 && tuning_params.path == FA_COOPMAT1 && !use_sparse &&
-        k_type_eff != GGML_TYPE_BF16 && v_type_eff != GGML_TYPE_BF16 &&
-        max_bias == 0.0f && logit_softcap == 0.0f &&
-        gqa_sgs >= 16 && gqa_sgs <= 64 && N <= 32) {
+    if (gqa_shader_ok && tuning_params.path == FA_COOPMAT1 && !use_sparse && N <= 32) {
         const uint32_t gqa_br = N > 16 ? 32 : 16;
-        uint32_t num_sg = 0;
-        for (uint32_t sg : { 8u, 4u }) {
-            if (gqa_sg_forced ? sg != gqa_sg_forced : (sg == 8 && gqa_br == 16)) {
-                // one row tile: 4 subgroups with Q in registers measured faster
-                continue;
-            }
-            const uint32_t kch = sg >= 8 ? 32 : 64;
-            const uint32_t wg  = sg * gqa_sgs;
-            // q8_0 K/V load in 8-quant octets: 32-dim blocks per subgroup and 4-byte aligned rows
-            const bool k_oct_ok = k_type_eff != GGML_TYPE_Q8_0 ||
-                                  (gqa_sgs % (kch / 8) == 0 && (16 * kch / 8) % gqa_sgs == 0 &&
-                                   nbk1 % 4 == 0 && nbk2 % 4 == 0 && nbk3 % 4 == 0);
-            // V^T is staged in pairs of rows, so a lane needs at least 2 consecutive V rows
-            const bool v_oct_ok = v_type_eff != GGML_TYPE_Q8_0 ||
-                                  ((HSV / sg) % 32 == 0 && gqa_sgs % (HSV / sg / 8) == 0 && 16 * (HSV / sg / 8) >= 2 * gqa_sgs &&
-                                   nbv1 % 4 == 0 && nbv2 % 4 == 0 && nbv3 % 4 == 0);
-            const bool v_rows_ok = v_type_eff == GGML_TYPE_Q8_0 || 16 * (HSV / sg / 4) >= 2 * gqa_sgs;
-            if (HSK % kch == 0 && HSV % (16 * sg) == 0 && wg / gqa_br <= gqa_sgs && k_oct_ok && v_oct_ok && v_rows_ok &&
-                (16 * kch / 4) % gqa_sgs == 0 && (16 * HSV / sg / 4) % gqa_sgs == 0 && gqa_sgs % (HSV / sg / 4) == 0 &&
-                wg <= ctx->device->properties.limits.maxComputeWorkGroupSize[0] &&
-                ggml_vk_flash_attn_gqa_shmem_support(ctx->device, gqa_br, sg, HSK, HSV, f32acc)) {
-                num_sg = sg;
-                break;
-            }
-        }
+        const uint32_t num_sg = gqa_pick_sg(gqa_br);
         if (num_sg) {
             tuning_params.path           = FA_COOPMAT1_GQA;
             tuning_params.block_rows     = gqa_br;
@@ -8446,6 +8573,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
+    }
+
+    // GGML_VK_FA_DEBUG=1: print the flash attention dispatch decision
+    static const bool fa_debug = [] { const char * e = getenv("GGML_VK_FA_DEBUG"); return e && atoi(e) != 0; }();
+    if (fa_debug) {
+        fprintf(stderr, "ggml_vulkan: FA HSK=%u HSV=%u neq1=%u KV=%u gqa_ratio=%u gqa_tokens=%u N=%u path=%d Br=%u Bc=%u wg=%ux%ux%u split_k=%u K=%s V=%s dequant=%d\n",
+                HSK, HSV, (uint32_t) neq1, KV, gqa_ratio, gqa_tokens, N, (int) tuning_params.path, Br, Bc, workgroups_x, workgroups_y, workgroups_z,
+                split_k, ggml_type_name(k_type_eff), ggml_type_name(v_type_eff), (int) use_dequant_kv);
     }
 
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
@@ -15542,7 +15677,14 @@ static bool ggml_vk_replay_uses(const ggml_cgraph * cgraph, F && f) {
     for (size_t w = 0; w < n_words; w++) {
         ggml_bitset_t bits = hs.used[w];
         while (bits) {
+#if defined(_MSC_VER) && !defined(__clang__)
+            // Windows port: MSVC has no __builtin_ctz
+            unsigned long ctz_idx = 0;
+            _BitScanForward(&ctz_idx, (unsigned long) bits);
+            const size_t i = (w << BITSET_SHR) + ctz_idx;
+#else
             const size_t i = (w << BITSET_SHR) + __builtin_ctz(bits);
+#endif
             bits &= bits - 1;
             if (!f(hs.keys[i], cgraph->use_counts[i])) {
                 return false;
