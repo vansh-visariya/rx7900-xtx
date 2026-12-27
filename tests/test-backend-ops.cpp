@@ -12101,6 +12101,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // Qwen3.8-27B prompt batches (512 columns): the other weight shapes (attn_k/v 1024, attn_gate 6144, attn_qkv 10240,
+    // attn_q 12288 rows; attn_output / ssm_out 5120 x 6144) for the CU-fill study (Round 38)
+    for (ggml_type type_a : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K}) {
+        for (int64_t m : {1024, 6144, 10240, 12288}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 512, 5120, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, 512, 6144, {1, 1}, {1, 1}));
+    }
+
     // K-quant / legacy mix of Qwen3.5/3.6-27B Q4_K_M-class quants at the verify batch; 69632 rows do not fit the cache
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S}) {
         for (int64_t m : {17408, 69632}) {
