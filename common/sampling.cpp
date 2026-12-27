@@ -721,6 +721,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
@@ -729,7 +731,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         result.push_back(id);
 
-        if (draft[i] != id) {
+        // do not accept draft tokens after an EOG - they are not output but would stay in the context
+        // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
+        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
             break;
         }
 
@@ -901,7 +905,18 @@ static llama_token spec_sample_weights(const std::vector<llama_token_data> & r, 
 static bool spec_accept_n_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs,
         const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
         std::vector<llama_token> & result) {
-    const size_t n0 = draft.size();
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const size_t n_draft = draft.size();
+    size_t n0 = n_draft;
+    bool eog_stop = false;
+    // do not accept draft tokens after an EOG; a trailing EOG still allows the bonus position
+    for (size_t j = 0; j + 1 < n_draft; ++j) {
+        if (llama_vocab_is_eog(vocab, draft[j])) {
+            n0 = j + 1;
+            eog_stop = true;
+            break;
+        }
+    }
 
     // target distributions at every draft position and the bonus position, on a clone advanced along the draft (a
     // grammar that starts constraining ends the block after that draft token, without a bonus position: the token
@@ -911,7 +926,7 @@ static bool spec_accept_n_block(struct common_sampler * gsmpl, struct llama_cont
     std::vector<std::vector<llama_token_data>> p;
     p.reserve(n0 + 1);
     size_t n = n0;
-    bool bonus = true;
+    bool bonus = !eog_stop;
     for (size_t j = 0; j <= n0; ++j) {
         common_sampler_sample(clone.get(), ctx, idxs[j], false);
         const llama_token_data_array & cp = clone->cur_p;
@@ -1014,6 +1029,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
     if (block && !is_replay && !draft.empty() && spec_accept_n_block(gsmpl, ctx, idxs, draft, draft_q, result)) {
         if (common_spec_stats_enabled()) {
             spec_stats_record_verify(gsmpl, ctx, idxs, draft, result, &draft_q);
@@ -1025,6 +1042,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(
     // a grammar that starts constraining within the batch (a lazy grammar's trigger) ends the verification at that
     // token: p at the later positions depends on the grammar, and backend-sampled positions have no logits for it
     bool grammar_started = false;
+    bool eog_stop = false;
 
     for (size_t i = 0; i < draft.size() && !grammar_started; i++) {
         const llama_token x = draft[i];
@@ -1032,6 +1050,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(
         if (is_replay) {
             common_sampler_accept(gsmpl, x, true);
             result.push_back(x);
+            // do not accept draft tokens after an EOG
+            if (llama_vocab_is_eog(vocab, x) && i + 1 < draft.size()) {
+                eog_stop = true;
+                break;
+            }
             continue;
         }
 
@@ -1048,6 +1071,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(
             common_sampler_accept(gsmpl, x, true);
             result.push_back(x);
             grammar_started = grammar_constrains(gsmpl);
+            // do not accept draft tokens after an EOG
+            if (llama_vocab_is_eog(vocab, x) && i + 1 < draft.size()) {
+                eog_stop = true;
+                break;
+            }
             continue;
         }
 
@@ -1063,7 +1091,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(
 
     // all drafts accepted: the bonus token is sampled from p (a replayed prefix can end on a grammar trigger; with
     // backend sampling that position has no logits to apply the grammar to, so the prefix ends the batch instead)
-    const bool bonus_ok = !grammar_started &&
+    const bool bonus_ok = !grammar_started && !eog_stop &&
         !(is_replay && grammar_constrains(gsmpl) && llama_get_sampled_token_ith(ctx, idxs[draft.size()]) != LLAMA_TOKEN_NULL);
 
     if (bonus_ok) {
