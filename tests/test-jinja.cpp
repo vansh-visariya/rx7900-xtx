@@ -458,6 +458,49 @@ static void test_expressions(testing & t) {
         "['b']"
     );
 
+    test_template(t, "array slice negative variable",
+        "{{ items[:-n]|string }}",
+        {{"items", json::array({"a", "b", "c"})}, {"n", 1}},
+        "['a', 'b']"
+    );
+
+    test_template(t, "array slice negative variable indent",
+        "{{ indent[:-indent_factor] }}",
+        {{"indent", "    "}, {"indent_factor", 2}},
+        "  "
+    );
+
+    test_template(t, "unary minus variable",
+        "{{ -n }}",
+        {{"n", 3}},
+        "-3"
+    );
+
+    test_template(t, "unary plus variable",
+        "{{ +n }}",
+        {{"n", -3}},
+        "-3"
+    );
+
+    test_template(t, "unary plus float",
+        "{{ +x }}",
+        {{"x", -1.5}},
+        "-1.5"
+    );
+
+    // Unary binds tighter than filter: -n|abs == (-n)|abs, not -(n|abs)
+    test_template(t, "unary minus then abs filter",
+        "{{ -n|abs }}",
+        {{"n", -3}},
+        "3"
+    );
+
+    test_template(t, "unary minus then number test",
+        "{{ -n is number }}",
+        {{"n", 3}},
+        "True"
+    );
+
     test_template(t, "array slice step",
         "{{ items[::2]|string }}",
         {{"items", json::array({"a", "b", "c"})}},
@@ -660,6 +703,78 @@ static void test_filters(testing & t) {
         "321"
     );
 
+    test_template(t, "unique",
+        "{{ items|unique|join(',') }}",
+        {{"items", json::array({3, 1, 3, 2, 1})}},
+        "3,1,2"
+    );
+
+    test_template(t, "unique case insensitive default",
+        "{{ items|unique|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B", "a"})}},
+        "a,b"
+    );
+
+    test_template(t, "unique case sensitive",
+        "{{ items|unique(case_sensitive=true)|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B", "a"})}},
+        "a,A,b,B"
+    );
+
+    test_template(t, "unique case sensitive positional",
+        "{{ items|unique(true)|list|length }}",
+        {{"items", json::array({"a", "A", "a"})}},
+        "2"
+    );
+
+    test_template(t, "unique with attribute",
+        "{{ items|unique(attribute='id')|join(attribute='v') }}",
+        {{"items", json::array({
+            json({{"id", "x"}, {"v", 1}}),
+            json({{"id", "y"}, {"v", 2}}),
+            json({{"id", "x"}, {"v", 3}}),
+        })}},
+        "12"
+    );
+
+    test_template(t, "unique with attribute case insensitive",
+        "{{ items|unique(attribute='id')|join(attribute='v') }}",
+        {{"items", json::array({
+            json({{"id", "x"}, {"v", 1}}),
+            json({{"id", "X"}, {"v", 2}}),
+            json({{"id", "y"}, {"v", 3}}),
+        })}},
+        "13"
+    );
+
+    test_template(t, "unique with attribute case sensitive",
+        "{{ items|unique(case_sensitive=true, attribute='id')|join(attribute='v') }}",
+        {{"items", json::array({
+            json({{"id", "x"}, {"v", 1}}),
+            json({{"id", "X"}, {"v", 2}}),
+            json({{"id", "x"}, {"v", 3}}),
+        })}},
+        "12"
+    );
+
+    test_template(t, "unique mixed types",
+        "{{ items|unique|list|length }}",
+        {{"items", json::array({1, 1.0, 2, "a", "a"})}},
+        "3"
+    );
+
+    test_template(t, "unique empty",
+        "{{ items|unique|list|length }}",
+        {{"items", json::array()}},
+        "0"
+    );
+
+    test_template(t, "unique length comparison",
+        "{{ (items|unique(case_sensitive=true)|list|length) != (items|length) }}",
+        {{"items", json::array({"call_1", "call_2", "call_1"})}},
+        "True"
+    );
+
     test_template(t, "sort",
         "{% for i in items|sort %}{{ i }}{% endfor %}",
         {{"items", json::array({3, 1, 2})}},
@@ -670,6 +785,36 @@ static void test_filters(testing & t) {
         "{% for i in items|sort(true) %}{{ i }}{% endfor %}",
         {{"items", json::array({3, 1, 2})}},
         "321"
+    );
+
+    test_template(t, "sort case insensitive default",
+        "{{ items|sort|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,a,b,B"
+    );
+
+    test_template(t, "sort case insensitive preserves order on tie",
+        "{{ items|sort|join(',') }}",
+        {{"items", json::array({"a", "A"})}},
+        "a,A"
+    );
+
+    test_template(t, "sort case insensitive reverse",
+        "{{ items|sort(reverse=true)|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B"})}},
+        "b,B,a,A"
+    );
+
+    test_template(t, "sort case sensitive",
+        "{{ items|sort(case_sensitive=true)|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,B,a,b"
+    );
+
+    test_template(t, "sort case sensitive positional",
+        "{{ items|sort(false, true)|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,B,a,b"
     );
 
     test_template(t, "sort with attribute",
@@ -1064,6 +1209,18 @@ static void test_namespace(testing & t) {
         json::object(),
         "3"
     );
+
+    test_template(t, "namespace attribute named like a dict method",
+        "{% set ns = namespace(items=[]) %}{{ 'yes' if ns.items else 'no' }}{% set ns.items = ns.items + [1] %}{{ ns.items | length }}{{ 'yes' if ns.items else 'no' }}",
+        json::object(),
+        "no1yes"
+    );
+
+    test_template(t, "dict keeps its methods",
+        "{% set d = {'items': 1} %}{% for k, v in d.items() %}{{ k }}={{ v }}{% endfor %}",
+        json::object(),
+        "items=1"
+    );
 }
 
 static void test_tests(testing & t) {
@@ -1110,7 +1267,7 @@ static void test_tests(testing & t) {
     );
 
     test_template(t, "is not equalto",
-        "{{ 'yes' if 3 is not equalto(4) }}",
+        "{{ 'yes' if 3 is not equalto 4 }}",
         json::object(),
         "yes"
     );
@@ -1122,7 +1279,7 @@ static void test_tests(testing & t) {
     );
 
     test_template(t, "is gt",
-        "{{ 'yes' if 3 is gt(2) }}",
+        "{{ 'yes' if 3 is gt 2 }}",
         json::object(),
         "yes"
     );
@@ -1134,7 +1291,7 @@ static void test_tests(testing & t) {
     );
 
     test_template(t, "is lt",
-        "{{ 'yes' if 2 is lt(3) }}",
+        "{{ 'yes' if 2 is lt 3 }}",
         json::object(),
         "yes"
     );
@@ -1151,6 +1308,12 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "is lt and gt",
+        "{{ 'yes' if x is lt 3 and x is gt 1 }}",
+        {{"x", 2}},
+        "yes"
+    );
+
     test_template(t, "is lower",
         "{{ 'yes' if 'lowercase' is lower }}",
         json::object(),
@@ -1163,10 +1326,34 @@ static void test_tests(testing & t) {
         "yes"
     );
 
-    test_template(t, "is sameas",
+    test_template(t, "is sameas boolean",
         "{{ 'yes' if x is sameas(false) }}",
         {{"x", false}},
         "yes"
+    );
+
+    test_template(t, "is sameas integer",
+        "{{ 'yes' if x is sameas(1) }}",
+        {{"x", 1}},
+        "yes"
+    );
+
+    test_template(t, "is sameas object",
+        "{{ 'yes' if x is sameas(x) }}",
+        {{"x", {{"y", false}}}},
+        "yes"
+    );
+
+    test_template(t, "is sameas ref object",
+        "{% set y = x.y %}{{ 'yes' if x.y is sameas(y) and x.y is not sameas(x.z) }}",
+        {{"x", {{"y", {{"z", 1}}}, {"z", {{"z", 1}}}}}},
+        "yes"
+    );
+
+    test_template(t, "is sameas undefined",
+        "{{ 'yes' if x is sameas(x) else 'no' }}",
+        json::object(),
+        "no"
     );
 
     test_template(t, "is boolean",
@@ -1202,6 +1389,12 @@ static void test_tests(testing & t) {
     test_template(t, "is integer",
         "{{ 'yes' if x is integer }}",
         {{"x", 1}},
+        "yes"
+    );
+
+    test_template(t, "is integer or float",
+        "{{ 'yes' if x.y is integer or x.y is float else 'no' }}",
+        {{"x", {{"y", 1.1}}}},
         "yes"
     );
 
@@ -1661,22 +1854,64 @@ static void test_array_methods(testing & t) {
         "2"
     );
 
+    test_template(t, "array|min case insensitive default",
+        "{{ ['B', 'a']|min }}",
+        json::object(),
+        "a"
+    );
+
+    test_template(t, "array|min case sensitive",
+        "{{ ['B', 'a']|min(case_sensitive=true) }}",
+        json::object(),
+        "B"
+    );
+
+    test_template(t, "array|min attribute case insensitive",
+        "{{ items|min(attribute='k')|tojson }}",
+        {{"items", json::array({
+            json({{"k", "B"}}),
+            json({{"k", "a"}}),
+        })}},
+        "{\"k\": \"a\"}"
+    );
+
+    test_template(t, "array|max case insensitive default",
+        "{{ ['B', 'a']|max }}",
+        json::object(),
+        "B"
+    );
+
+    test_template(t, "array|max case sensitive",
+        "{{ ['B', 'a']|max(case_sensitive=true) }}",
+        json::object(),
+        "a"
+    );
+
+    test_template(t, "array|max attribute case insensitive",
+        "{{ items|max(attribute='k')|tojson }}",
+        {{"items", json::array({
+            json({{"k", "B"}}),
+            json({{"k", "a"}}),
+        })}},
+        "{\"k\": \"B\"}"
+    );
+
     test_template(t, "array|min attribute",
-        "{{ items|min(attribute='x') }}",
+        "{{ items|min(attribute='x')|tojson }}",
         {{"items", json::array({
             json({{"x", 2}}),
             json({{"x", 1}}),
         })}},
-        "{'x': 1}"
+        "{\"x\": 1}"
     );
 
     test_template(t, "array|max attribute",
-        "{{ items|max(attribute='x') }}",
+        "{{ items|max(attribute='x')|tojson }}",
         {{"items", json::array({
             json({{"x", 2}}),
             json({{"x", 1}}),
         })}},
-        "{'x': 2}"
+        "{\"x\": 2}"
     );
 
     // not used by any chat templates
@@ -1844,10 +2079,34 @@ static void test_object_methods(testing & t) {
         "b=1 c=2 a=3 "
     );
 
+    test_template(t, "dictsort case insensitive default",
+        "{% for k, v in obj|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"b", 2}, {"A", 1}, {"a", 3}, {"B", 4}}}},
+        "A=1 a=3 b=2 B=4 "
+    );
+
+    test_template(t, "dictsort case insensitive reverse",
+        "{% for k, v in obj|dictsort(reverse=true) %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"b", 2}, {"A", 1}, {"a", 3}, {"B", 4}}}},
+        "b=2 B=4 A=1 a=3 "
+    );
+
+    test_template(t, "dictsort by value case insensitive",
+        "{% for k, v in obj|dictsort(by='value') %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"x", "b"}, {"y", "A"}, {"z", "a"}}}},
+        "y=A z=a x=b "
+    );
+
     test_template(t, "dictsort case sensitive",
         "{% for k, v in obj|dictsort(case_sensitive=true) %}{{ k }}={{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"A", 1}, {"b", 2}, {"B", 2}, {"c", 3}}}},
         "A=1 B=2 a=1 b=2 c=3 "
+    );
+
+    test_template(t, "dictsort non-string keys",
+        "{% for k, v in {10: true, 2: true}|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        json::object(),
+        "2=True 10=True "
     );
 
     test_template(t, "object|tojson",
